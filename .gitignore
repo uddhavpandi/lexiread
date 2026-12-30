@@ -8,6 +8,10 @@
 venv/
 ENV/
 
+# --- Local ONNX models (bundled locally; fetch with scripts/download_models.py) ---
+resources/models/handwriting/*.onnx
+resources/models/language/*.onnx
+
 # --- App data & local database (created at runtime; may hold user data) ---
 Backend/lexassist.db
 Backend/lexassist.db-journal

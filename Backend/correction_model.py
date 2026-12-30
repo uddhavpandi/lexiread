@@ -11,12 +11,18 @@ Inference: an unknown word is corrected by combining the trained corruption
           map with edit-distance-1 candidates from the dataset, ranked by
           confusion frequency and word frequency (earlier = more common).
 
-This is the offline fallback / verifier for the handwriting features; the
-primary handwriting reader is a pretrained vision model (Gemini) when a key
-is configured. No correction is ever invented for words already in the dataset.
+This runs after the local ONNX handwriting reader (handwriting_local.py) and
+is also used to restore spaces the OCR may have dropped. The frequency-ordered
+lexicon (resources/dictionaries/english_words.txt, ~47k words) plus a large
+standard-English guard dictionary (resources/dictionaries/english_dictionary.txt,
+~360k words) keep valid words such as "books", "fox", "viewer" or technical
+terms unchanged.
 """
+import os
 import re
 from collections import Counter, defaultdict
+from functools import lru_cache
+from pathlib import Path
 
 # Frequency-ordered dataset of common English words.
 WORDS = (
@@ -153,6 +159,190 @@ WORDS = list(dict.fromkeys(WORDS))  # de-duplicate, keep first (most frequent) r
 WORDSET = set(WORDS)
 RANK = {w: i for i, w in enumerate(WORDS)}
 
+# Common misspellings / missing-apostrophe forms corrected before the general
+# spelling model runs. They stay in the big frequency/dictionary files, so
+# is_valid_word() explicitly rejects them (see below).
+COMMON_MISSPELLINGS = {
+    "definately": "definitely", "definetly": "definitely", "definitly": "definitely",
+    "definate": "definite",
+    "recieve": "receive", "recieved": "received", "seperate": "separate",
+    "seperated": "separated", "occured": "occurred", "occuring": "occurring",
+    "untill": "until", "alot": "a lot", "wierd": "weird", "thier": "their",
+    "teh": "the", "adn": "and", "becuase": "because", "beacuse": "because",
+    "freind": "friend", "beleive": "believe", "tommorow": "tomorrow",
+    "tomorow": "tomorrow", "accomodate": "accommodate", "acheive": "achieve",
+    "arguement": "argument", "calender": "calendar", "cemetary": "cemetery",
+    "changable": "changeable", "collegue": "colleague", "comming": "coming",
+    "commitee": "committee", "concious": "conscious", "curiousity": "curiosity",
+    "embarass": "embarrass", "enviroment": "environment", "existance": "existence",
+    "foriegn": "foreign", "goverment": "government", "grammer": "grammar",
+    "happend": "happened", "hieght": "height", "humourous": "humorous",
+    "independant": "independent", "knowlege": "knowledge", "libary": "library",
+    "lisence": "license", "maintainance": "maintenance", "millenium": "millennium",
+    "neccessary": "necessary", "neice": "niece", "noticable": "noticeable",
+    "occassion": "occasion", "occurence": "occurrence", "persistant": "persistent",
+    "posession": "possession", "prefered": "preferred", "priviledge": "privilege",
+    "publically": "publicly", "realy": "really", "refered": "referred",
+    "relevent": "relevant", "religous": "religious", "remeber": "remember",
+    "resistence": "resistance", "succesful": "successful", "supercede": "supersede",
+    "suprise": "surprise", "tendancy": "tendency", "truely": "truly",
+    "unfortunatly": "unfortunately", "vaccum": "vacuum", "wich": "which",
+    "writting": "writing", "becaus": "because", "beutiful": "beautiful",
+    "beatiful": "beautiful", "buisness": "business", "diffrent": "different",
+    "differant": "different", "excellentt": "excellent", "familly": "family",
+    "finaly": "finally", "gratefull": "grateful", "hobbys": "hobbies",
+    "intresting": "interesting", "intersting": "interesting", "lonly": "lonely",
+    "mornin": "morning", "nothin": "nothing", "oppurtunity": "opportunity",
+    "playgroud": "playground", "quesion": "question", "queston": "question",
+    "scince": "science", "sience": "science", "somthing": "something",
+    "sumthing": "something", "techer": "teacher", "taecher": "teacher",
+    "thnk": "think", "togather": "together", "togther": "together",
+    "verry": "very", "wanna": "wanna", "wat": "what", "whta": "what",
+    "yestarday": "yesterday", "yesterdy": "yesterday", "yuor": "your",
+    "yoru": "your", "youre": "you're", "theyre": "they're",
+    "dont": "don't", "cant": "can't", "wont": "won't", "didnt": "didn't",
+    "doesnt": "doesn't", "isnt": "isn't", "arent": "aren't", "wasnt": "wasn't",
+    "werent": "weren't", "hasnt": "hasn't", "havent": "haven't", "hadnt": "hadn't",
+    "shouldnt": "shouldn't", "wouldnt": "wouldn't", "couldnt": "couldn't",
+    "weve": "we've", "youve": "you've", "theyve": "they've",
+    "couldve": "could've", "wouldve": "would've", "shouldve": "should've",
+    "im": "I'm", "ive": "I've", "thats": "that's", "whats": "what's",
+    "hes": "he's", "shes": "she's", "wheres": "where's", "theres": "there's",
+    "heres": "here's", "whos": "who's",
+}
+# Remove no-op entries (e.g. "wanna" -> "wanna" is intentionally left alone).
+COMMON_MISSPELLINGS = {k: v for k, v in COMMON_MISSPELLINGS.items() if k != v}
+
+# Dictionary files:
+#  - english_words.txt      : ~47k frequency-ordered English words (rank = frequency)
+#  - english_dictionary.txt : ~360k standard English words (guard for long words)
+_DICT_DIR = Path(__file__).resolve().parent.parent / "resources" / "dictionaries"
+_FREQ_PATH = Path(os.getenv("LEXI_WORDLIST", _DICT_DIR / "english_words.txt"))
+_LARGE_DICT_PATH = Path(os.getenv("LEXI_DICTIONARY", _DICT_DIR / "english_dictionary.txt"))
+_SYSTEM_DICT = Path("/usr/share/dict/words")
+
+# Words up to this frequency rank (~13.6k, frequency count >= ~1500) are
+# trusted as valid even when short. Rare short words (e.g. "rad", "hols") are
+# deliberately not trusted so learner misspellings still get corrected; all
+# longer words (>= 5 letters) are trusted from the large standard dictionary.
+COMMON_VALID_RANK = 13600
+
+
+@lru_cache(maxsize=1)
+def _load_freq() -> tuple[tuple[str, ...], dict[str, int]]:
+    words: list[str] = []
+    seen: set[str] = set()
+    if _FREQ_PATH.is_file():
+        try:
+            for line in _FREQ_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+                w = line.strip().lower()
+                if w.isascii() and w.isalpha() and w not in seen:
+                    seen.add(w)
+                    words.append(w)
+        except Exception:
+            pass
+    if not words:
+        words = list(WORDS)
+        seen = set(words)
+    else:
+        # Ensure the curated learner vocabulary is present too.
+        for w in WORDS:
+            if w not in seen:
+                seen.add(w)
+                words.append(w)
+    return tuple(words), {w: i for i, w in enumerate(words)}
+
+
+FREQ_WORDS, FREQ_RANK = _load_freq()
+FREQ_SET = frozenset(FREQ_WORDS)
+# Candidate vocabulary for spelling correction (curated misspellings are never
+# valid correction targets).
+LEXICON = frozenset(
+    w for w in (FREQ_SET | WORDSET) if w not in COMMON_MISSPELLINGS
+)
+
+
+@lru_cache(maxsize=1)
+def _large_dict() -> frozenset[str]:
+    words: set[str] = set()
+    for candidate in (_LARGE_DICT_PATH, _SYSTEM_DICT):
+        if candidate and Path(candidate).is_file():
+            try:
+                for line in Path(candidate).read_text(encoding="utf-8", errors="ignore").splitlines():
+                    w = line.strip().lower()
+                    if w.isascii() and w.isalpha() and len(w) >= 5:
+                        words.add(w)
+            except Exception:
+                pass
+            if words:
+                break
+    return frozenset(words)
+
+
+def _valid_words() -> frozenset[str]:
+    """All guarded valid words (used by restore_spaces / documentation)."""
+    return frozenset(set(_large_dict()) | set(FREQ_WORDS[:COMMON_VALID_RANK]) | WORDSET)
+
+
+VALID_WORDS = _valid_words()
+
+_SUFFIXES = ("s", "es", "ed", "ing", "er", "est", "ly", "d")
+
+
+def _base_valid(low: str) -> bool:
+    if low in COMMON_MISSPELLINGS:
+        return False
+    if low in WORDSET:
+        return True
+    rank = FREQ_RANK.get(low)
+    if rank is not None and rank < COMMON_VALID_RANK:
+        return True
+    if len(low) >= 5 and low in _large_dict():
+        return True
+    return False
+
+
+def is_valid_word(low: str) -> bool:
+    """True for known English words and their regular inflections.
+
+    Protects real words (including technical terms, inflections and words
+    missing from the frequency list such as 'viewer') from being wrongly
+    'corrected', while keeping common misspellings correctable.
+    """
+    if low in COMMON_MISSPELLINGS:
+        return False
+    if _base_valid(low):
+        return True
+    for suffix in _SUFFIXES:
+        if low.endswith(suffix) and len(low) > len(suffix) + 2:
+            stem = low[: -len(suffix)]
+            if _base_valid(stem):
+                return True
+            if len(stem) > 2 and stem[-1] == stem[-2] and _base_valid(stem[:-1]):
+                return True  # running -> run
+            if stem.endswith("i") and _base_valid(stem[:-1] + "y"):
+                return True  # happily -> happy
+    return False
+
+
+def _is_adjacent_swap(a: str, b: str) -> bool:
+    if len(a) != len(b):
+        return False
+    diffs = [i for i in range(len(a)) if a[i] != b[i]]
+    if len(diffs) != 2 or diffs[1] != diffs[0] + 1:
+        return False
+    i, j = diffs
+    return a[i] == b[j] and a[j] == b[i]
+
+
+def _is_reversal_only(a: str, b: str) -> bool:
+    if len(a) != len(b):
+        return False
+    diffs = [(x, y) for x, y in zip(a, b) if x != y]
+    return len(diffs) == 1 and tuple(sorted(diffs[0])) in [
+        tuple(sorted(p)) for p in REVERSAL_PAIRS
+    ]
+
 REVERSAL_PAIRS = [("b", "d"), ("p", "q"), ("n", "u"), ("m", "w"), ("s", "z")]
 SWAP = {}
 for _a, _b in REVERSAL_PAIRS:
@@ -193,18 +383,18 @@ def _edit1_candidates(word):
     for i in range(len(word) + 1):  # insertions
         for c in letters:
             cand = word[:i] + c + word[i:]
-            if cand in WORDSET:
+            if cand in LEXICON:
                 found.add(cand)
     for i in range(len(word)):  # deletions / substitutions
-        if word[:i] + word[i + 1:] in WORDSET:
+        if word[:i] + word[i + 1:] in LEXICON:
             found.add(word[:i] + word[i + 1:])
         for c in letters:
             cand = word[:i] + c + word[i + 1:]
-            if cand in WORDSET and cand != word:
+            if cand in LEXICON and cand != word:
                 found.add(cand)
     for i in range(len(word) - 1):  # transpositions
         cand = word[:i] + word[i + 1] + word[i] + word[i + 2:]
-        if cand in WORDSET:
+        if cand in LEXICON:
             found.add(cand)
     return found
 
@@ -245,19 +435,28 @@ def _levenshtein(a, b, max_dist=2):
     return prev[-1]
 
 
+@lru_cache(maxsize=4096)
 def _edit2_candidate(word):
     """Fallback for two-letter errors (e.g. 'scheel' -> 'school').
 
-    Searches vocabulary words with the same first letter within edit
-    distance 2; prefers the smallest distance, then the most common word.
+    Searches the top ~20k frequency words plus the learner vocabulary for
+    words with the same first letter within edit distance 2; prefers the
+    smallest distance, then the most common word.
     """
     best, best_key = None, None
-    for cand in WORDS:
-        if cand[0] != word[0] or abs(len(cand) - len(word)) > 2:
+    if len(word) < 4:
+        return None
+    pool = list(FREQ_WORDS[:15000])
+    pool_set = set(pool)
+    pool.extend(w for w in WORDS if w not in pool_set)
+    for cand in pool:
+        if cand in COMMON_MISSPELLINGS:
+            continue
+        if cand[:2] != word[:2] or abs(len(cand) - len(word)) > 1:
             continue
         dist = _levenshtein(word, cand, 2)
         if dist <= 2:
-            key = (dist, RANK[cand])
+            key = (dist, FREQ_RANK.get(cand, 99999), RANK.get(cand, 99999))
             if best_key is None or key < best_key:
                 best, best_key = cand, key
     return best
@@ -266,17 +465,47 @@ def _edit2_candidate(word):
 def correct_word(word):
     """Return (corrected_word, explanation) or (word, '') if already correct/unknown."""
     lowered = word.lower()
-    if lowered in WORDSET or len(lowered) < 3:
+    if is_valid_word(lowered) or len(lowered) < 3:
         return word, ""
     scores = Counter()
     for cand, count in CORRUPT_MAP.get(lowered, {}).items():
         scores[cand] += count * 2.0
     for cand in _reversal_variants(lowered):
-        if cand in WORDSET:
+        if cand in WORDSET or (cand in LEXICON and FREQ_RANK.get(cand, 99999) < COMMON_VALID_RANK):
+            # Reversal candidates: only trust genuinely common words (e.g.
+            # "rad" -> "rab" must not win because "rab" is a rare token).
             scores[cand] += 3.0
+    # Only trust edit-1 suggestions that match typical handwriting/learner
+    # slips: a missing or extra letter, adjacent swap, or letter reversal.
+    # Arbitrary same-length substitutions corrupt real words/names (Rev->Red).
     for cand in _edit1_candidates(lowered):
-        scores[cand] += 1.0
+        ok = (
+            len(cand) == len(lowered) + 1
+            or len(cand) == len(lowered) - 1
+            or _is_adjacent_swap(lowered, cand)
+            or _is_reversal_only(lowered, cand)
+        )
+        if not ok or len(cand) < 3:
+            continue
+        rank = FREQ_RANK.get(cand, 99999)
+        # Very short misspellings ("lik", "rad") only map to common words;
+        # rare tokens like "revs" must not "fix" abbreviations like "Rev.".
+        if len(lowered) <= 3 and rank >= 6000:
+            continue
+        # Prefer everyday words strongly over obscure lexicon entries.
+        if rank < 3000:
+            scores[cand] += 2.5
+        elif rank < 10000:
+            scores[cand] += 2.0
+        elif rank < 20000:
+            scores[cand] += 1.5
+        else:
+            scores[cand] += 1.0
     if not scores:
+        # Two-edit fallback only for longer words; short tokens like "Rev" are
+        # usually abbreviations/names and get corrupted by fuzzy matching.
+        if len(lowered) < 4:
+            return word, ""
         best2 = _edit2_candidate(lowered)
         if best2 is None:
             return word, ""
@@ -295,7 +524,12 @@ def correct_word(word):
 
     best, best_score = max(
         scores.items(),
-        key=lambda kv: (kv[1], _prefix_len(lowered, kv[0]), -RANK.get(kv[0], 99999)),
+        key=lambda kv: (
+            kv[1],
+            _prefix_len(lowered, kv[0]),
+            -RANK.get(kv[0], 99999),
+            -FREQ_RANK.get(kv[0], 99999),
+        ),
     )
     # Guard against over-correcting valid out-of-vocabulary words: a bare
     # edit-distance guess is only trusted when it clearly keeps the word's
@@ -313,17 +547,125 @@ def correct_word(word):
     return corrected, _explain(lowered, best)
 
 
+# Vocabulary trusted for splitting glued OCR words: common frequency words
+# (top ~12k) plus the curated learner list. Keeping this tight avoids bogus
+# splits from obscure dictionary entries.
+_SPLIT_WORDS = frozenset(
+    (set(FREQ_WORDS[:12000]) | WORDSET) - set(COMMON_MISSPELLINGS)
+)
+
+
+def _split_glued_token(token: str) -> str | None:
+    """Split an OCR-glued token such as 'overthe' into 'over the'."""
+    low = token.lower()
+    if len(low) < 5 or is_valid_word(low) or low in COMMON_MISSPELLINGS:
+        return None
+    n = len(low)
+    # dp[pos] = (score, pieces); fewer pieces is better, common words preferred.
+    dp: list[tuple[float, list[str]] | None] = [None] * (n + 1)
+    dp[0] = (0.0, [])
+    for i in range(1, n + 1):
+        for j in range(max(0, i - 24), i):
+            state = dp[j]
+            if state is None:
+                continue
+            piece = low[j:i]
+            if len(piece) < 2:
+                continue
+            if piece not in _SPLIT_WORDS:
+                continue
+            if len(piece) == 2 and piece not in WORDSET and FREQ_RANK.get(piece, 99999) >= 3000:
+                continue
+            # Prefer common vocabulary and fewer pieces.
+            rank = FREQ_RANK.get(piece, 99999)
+            piece_cost = 1.0 + (0.0 if piece in RANK or rank < 5000 else 1.2)
+            candidate = (state[0] + piece_cost, state[1] + [piece])
+            if dp[i] is None or candidate[0] < dp[i][0]:
+                dp[i] = candidate
+    result = dp[n]
+    if result is None or len(result[1]) < 2 or len(result[1]) > 3:
+        return None
+    pieces = result[1]
+    # Require at least one common word so rare dictionary words do not create
+    # bogus splits (e.g. "Ilile" -> "I lile").
+    if not any(p in RANK or FREQ_RANK.get(p, 99999) < 8000 for p in pieces):
+        return None
+    if token.isupper():
+        pieces = [p.upper() for p in pieces]
+    elif token[0].isupper():
+        pieces = [pieces[0].capitalize()] + pieces[1:]
+    return " ".join(pieces)
+
+
+def restore_spaces(text: str) -> str:
+    """Re-insert spaces the OCR fallback may have dropped (no other change)."""
+    def repl(match):
+        token = match.group(0)
+        split = _split_glued_token(token)
+        return split if split else token
+
+    return re.sub(r"[A-Za-z]{4,}", repl, text)
+
+
+def _apply_common_misspelling(token: str) -> str | None:
+    """Correct a curated common misspelling, preserving case."""
+    low = token.lower()
+    fix = COMMON_MISSPELLINGS.get(low)
+    if not fix:
+        return None
+    if fix == fix.upper() or low in {"im", "ive"}:
+        return fix  # I'm / I've always use capital I
+    if token.isupper():
+        return fix.upper()
+    if token[:1].isupper():
+        return fix[:1].upper() + fix[1:]
+    return fix
+
+
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
+
+
 def correct_text(text):
-    """Correct every word in `text`; return (corrected_text, mistakes list)."""
+    """Correct spelling in `text`; return (corrected_text, mistakes list).
+
+    Handles curated common misspellings and missing apostrophes first, then
+    unknown words via the trained confusion/edit-distance model. Contractions
+    ("don't", "couldn't") are kept intact as single tokens.
+    """
     mistakes, seen = [], set()
 
     def repl(match):
         original = match.group(0)
+        low = original.lower()
+        # Contraction token: verify the base before the apostrophe is valid;
+        # leave contractions untouched (grammar rules handle apostrophes).
+        base_fix = _apply_common_misspelling(original)
+        if base_fix is not None:
+            if base_fix != original and low not in seen:
+                seen.add(low)
+                explanation = (
+                    "Missing apostrophe." if "'" in base_fix and "'" not in original
+                    else "Common misspelling."
+                )
+                mistakes.append({
+                    "found": original,
+                    "corrected": base_fix,
+                    "explanation": explanation,
+                    "type": "spelling",
+                })
+            return base_fix
+        if "'" in original:
+            return original
         corrected, why = correct_word(original)
-        if corrected != original and original.lower() not in seen:
-            seen.add(original.lower())
-            mistakes.append({"found": original, "corrected": corrected, "explanation": why})
+        if corrected != original and low not in seen:
+            seen.add(low)
+            mistakes.append({
+                "found": original,
+                "corrected": corrected,
+                "explanation": why,
+                "type": "spelling",
+            })
         return corrected
 
-    corrected_text = re.sub(r"[A-Za-z]+", repl, text)
+    corrected_text = _WORD_TOKEN_RE.sub(repl, text)
     return corrected_text, mistakes

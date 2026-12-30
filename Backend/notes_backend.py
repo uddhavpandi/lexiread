@@ -3,11 +3,13 @@
 Features (learning support only, no dyslexia detection/diagnosis):
 - Syllabify typed text (pyphen) for an easy-reading view.
 - Extract text from uploaded PDF / DOCX / TXT documents (local).
-- Optional: handwritten-image OCR via Gemini, only if GEMINI_API_KEY is set.
+- Handwritten-image OCR runs fully locally (ONNX models bundled in
+  resources/models/handwriting; no API key, no network at runtime).
 - Save exported reading-view PDFs and serve them back (Conversion History).
 - Conversion History: only the latest 5 outputs are kept; the 6th conversion
   permanently deletes the oldest record (and its saved PDF, if any).
 """
+import asyncio
 import io
 import json
 import logging
@@ -23,7 +25,6 @@ import pyphen
 from dotenv import load_dotenv
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
-from PIL import Image
 from pydantic import BaseModel
 
 load_dotenv()
@@ -39,20 +40,6 @@ MAX_HISTORY = 5  # only the previous 5 outputs are ever kept
 logger = logging.getLogger(__name__)
 
 _dic = pyphen.Pyphen(lang="en_US")
-
-
-def _gemini_client():
-    """Create a Gemini client lazily; return None if no key is configured."""
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        logger.warning(
-            "GEMINI_API_KEY is not set; handwriting photo OCR is unavailable. "
-            "Set it in the environment (or Render dashboard) to enable it."
-        )
-        return None
-    from google import genai  # imported lazily so the app runs without it
-
-    return genai.Client(api_key=api_key)
 
 
 class TextRequest(BaseModel):
@@ -206,43 +193,38 @@ async def extract_document(file: UploadFile = File(...)):
 
 @router.post("/trocr")
 async def handle_vision_ocr(file: UploadFile = File(...)):
-    """Handwritten photo -> text. Optional feature: needs GEMINI_API_KEY."""
+    """Handwritten photo -> text, using the local ONNX OCR pipeline."""
     img_bytes = await file.read()
     if not img_bytes:
         raise HTTPException(status_code=400, detail="Empty image file.")
-    try:
-        image = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid or corrupted image.")
+    if file.content_type and not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="Please upload an image of your handwriting.")
 
-    client = _gemini_client()
-    if client is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Handwriting conversion is unavailable right now. "
-            "Please type your text or upload a document instead.",
-        )
+    from handwriting_local import HandwritingUnavailable, recognize_page
+    from language_checker import check_text
 
-    prompt = (
-        "Extract the text from this handwritten note. Correct obvious spelling "
-        "mistakes so it is readable. Return ONLY the corrected text."
-    )
     try:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash", contents=[prompt, image]
-        )
+        result = await asyncio.to_thread(recognize_page, img_bytes)
+    except HandwritingUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Handwriting OCR failed: {e}")
+        logger.exception("Local handwriting OCR failed")
+        raise HTTPException(status_code=500, detail=f"Handwriting OCR failed: {e}")
 
-    final_text = (response.text or "").strip() if response else ""
+    final_text = str(result.get("text", "")).strip()
     if not final_text:
         raise HTTPException(status_code=400, detail="No text detected in image.")
-    # Light-touch tidy-up from the dataset-trained correction model, so the
-    # reading view shows clean words (it never changes correct words).
-    from correction_model import correct_text
-
-    final_text, _ = correct_text(final_text)
-    return _result(final_text)
+    # Local spelling + grammar correction so the reading view shows clean,
+    # grammatically correct text; the semantic model guards meaning.
+    check = await asyncio.to_thread(check_text, final_text)
+    final_text = check["corrected_text"]
+    out = _result(final_text)
+    out["lines"] = result.get("lines", [])
+    out["ocr_meta"] = result.get("meta", {})
+    out["language_meta"] = check.get("meta", {})
+    return out
 
 
 @router.post("/save-pdf")

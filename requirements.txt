@@ -7,9 +7,12 @@ pydantic>=2.0
 # Reading support
 pyphen>=0.14        # syllable splitting
 PyMuPDF>=1.24       # PDF text extraction (imported as fitz)
-Pillow>=10          # handwritten-image handling
+Pillow>=10          # image handling
 
-# Optional: handwritten-note OCR (app runs fine without a key)
-google-genai>=1.0
+# Local handwriting OCR + language models (fully offline at runtime;
+# models in resources/models/handwriting and resources/models/language)
+onnxruntime>=1.20
+opencv-python-headless>=4.10
+tokenizers>=0.20,<1.0   # TrOCR / T5 / MiniLM tokenizers (1.x changed the decode API)
 
 python-dotenv>=1.0

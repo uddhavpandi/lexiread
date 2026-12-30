@@ -10,8 +10,10 @@ dyslexia — it helps students read and write more comfortably.
   (PDF / DOCX / TXT) or upload a handwritten photo — each tab holds only its
   input control, and the converted text always appears in the single reading
   view below. Document text is extracted locally (PyMuPDF for PDF,
-  standard-library XML parsing for DOCX); handwritten photos use Gemini vision
-  OCR plus the dataset-trained local correction (needs `GEMINI_API_KEY`).
+  standard-library XML parsing for DOCX); handwritten photos use the fully
+  local ONNX handwriting pipeline (DBNet detection → fast CTC recogniser →
+  TrOCR fallback → local spelling, grammar and semantic correction), with no
+  API key or network at runtime.
 - **Style Customizer (live preview):** font size, weight, letter/word/line
   spacing, text colour and paper colour.
 - **Syllable Mode** toggle, **Reading Ruler**, click-any-word read-aloud, and
@@ -38,11 +40,22 @@ dyslexia — it helps students read and write more comfortably.
 - Upload a photo of handwriting → shows **what you wrote**, the **corrected text**
   in an easy-reading view, and a gentle **words-to-practise list** (found →
   corrected, with the kind of mistake, e.g. letter reversal)
-- Handwriting is read by the pretrained Gemini vision model when a key is set;
-  results are verified by the local dataset-trained correction model
-  (`Backend/correction_model.py`: a frequency-ordered wordlist dataset →
-  synthetic reversal/missing-letter/swap corruptions are learned at startup →
-  ranked corrections at inference)
+- Handwriting is read fully locally by bundled ONNX models (PP-OCRv4 DBNet
+  detection → fast CTC recogniser → TrOCR fallback on low-confidence lines);
+  results are then corrected by the local language pipeline:
+  - **Spelling** — the dataset-trained correction model
+    (`Backend/correction_model.py`: synthetic reversal/missing-letter/swap
+    corruptions + curated common misspellings and missing apostrophes, ranked
+    over a ~47k frequency-ordered lexicon) guarded by a ~360k-word dictionary.
+  - **Grammar & syntax** — deterministic rules (`Backend/grammar_model.py`) for
+    subject–verb agreement, do-support/modals, verb forms, a/an, confusables
+    (their/there/they're, your/you're, its/it's, to/too, then/than, …),
+    plurals/number agreement, comparatives, capitalisation and spacing, plus a
+    local T5-efficient-mini GEC model whose rewrites are accepted only through a
+    conservative diff filter.
+  - **Semantic guard** — a local MiniLM sentence-embedding model
+    (`Backend/semantic_model.py`) checks that rewrites keep the original
+    meaning and reports a meaning-preservation score/coherence.
 - Corrected text supports **read-aloud with real-time word highlighting**,
   click-a-word read-aloud, and **Syllable Mode**
 - **Download Report (.txt)** → a plain-text correction report (what you wrote,
@@ -72,9 +85,13 @@ underline/italics), and no red/green colour coding for mistakes.
 
 ## Tech stack
 - **Backend:** Python · FastAPI · Uvicorn · SQLite · PyMuPDF · pyphen · Pillow
+- **Local handwriting OCR:** ONNX Runtime · OpenCV · tokenizers
+  (PP-OCRv4 DBNet + fast CTC recogniser, TrOCR-base handwritten fallback)
+- **Local language correction:** ONNX Runtime · tokenizers
+  (T5-efficient-mini grammar correction + all-MiniLM-L6-v2 sentence embeddings,
+  int8 quantized; rule engine for syntax)
 - **Frontend:** HTML/CSS/JS · Bootstrap 5 · GSAP · jsPDF 2.5.1 (CDN) · Web Speech API
 - **Fonts:** OpenDyslexic Regular & Bold, bundled locally in `Frontend/fonts/`
-- Optional: Google Gemini (`google-genai`) for handwritten-note OCR
 
 ## Run it (one server serves API + frontend)
 
@@ -92,8 +109,16 @@ Fresh setup instead of the bundled venv:
 python -m venv venv
 venv\Scripts\activate
 pip install -r requirements.txt
+python scripts/download_models.py   # one-time: fetch bundled ONNX models (~660 MB) + dictionaries
 python -m uvicorn main:app --app-dir Backend --port 8000
 ```
+
+The downloaded model files live in `resources/models/handwriting/` (OCR) and
+`resources/models/language/` (T5 grammar + MiniLM embeddings) and are loaded
+from disk at runtime; the app never downloads models or calls any external API.
+The large `.onnx` files are git-ignored, so the setup script rebuilds them (and
+both dictionary files) on a fresh checkout/deployment (the repo is already
+populated locally).
 
 ## Accounts (optional, self-hosted)
 Sign up with name, username, email, country code + mobile number, date of birth,
@@ -133,6 +158,13 @@ which also changes the password fingerprint key).
   - `writing_analysis` — writing analysis scores
 - **Conversion History:** `Backend/data/history.json` (latest 5 records per user)
 - **Exported PDFs saved to history:** `Backend/data/pdfs/`
+- **Handwriting OCR cache:** `Backend/data/ocr_cache.sqlite` (latest 200 image hashes)
+- **Bundled local models:** `resources/models/handwriting/` (OCR) and
+  `resources/models/language/` (T5 GEC + MiniLM embeddings)
+- **English dictionaries:** `resources/dictionaries/english_words.txt`
+  (~46.7k frequency-ordered English words; top ~13.6k common words trusted as
+  valid short words) and `resources/dictionaries/english_dictionary.txt`
+  (~360k standard English words, length ≥ 5, guard for longer/technical words)
 - Guest tools work without an account; guest results are not saved to Conversion History.
 
 ## Configuration
@@ -145,12 +177,94 @@ secrets at import time). Real environment variables still take precedence.
   `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
   `AUTH_SECRET` is accepted as an alias; if neither is set, a development
   fallback is used (changing the key resets all logged-in sessions).
-- `GEMINI_API_KEY` — needed for the handwritten-photo features: **Identify &
-  Correct Errors** and **Notes Converter → Scan Handwriting (Photo)**. Without
-  it those requests return HTTP 503 ("Handwriting checking is unavailable
-  right now…") and the server log shows a `GEMINI_API_KEY is not set` warning.
-  The rest of the app (typed text, PDF/DOCX/TXT upload, writing practice,
-  accounts) works without it.
+- **Local handwriting OCR needs no API key.** Both **Identify & Correct
+  Errors** and **Notes Converter → Handwritten Photo** use bundled ONNX models
+  from `resources/models/handwriting/` via `Backend/handwriting_local.py`.
+  Optional tuning (all optional; defaults are good):
+  - `HW_MODELS_DIR` — override the bundled model folder.
+  - `HW_FALLBACK_MODE=auto` — `auto` routes low-confidence lines to TrOCR
+    (real human handwriting normally lands here because the printed-text fast
+    recogniser scores 0.5–0.86 on IAM handwriting), `always` sends every line
+    to TrOCR (maximum accuracy), `never` uses only the fast recogniser.
+  - `HW_FAST_CONFIDENCE=0.90` — confidence below which a line goes to TrOCR.
+  - `HW_CACHE=1` — SQLite hash cache (`Backend/data/ocr_cache.sqlite`); set `0`
+    to disable.
+  - `HW_PROVIDERS=CPUExecutionProvider` — ONNX Runtime execution provider(s)
+    (CPU is the default and fastest here; e.g. `CUDAExecutionProvider` on NVIDIA).
+- **Local language correction needs no API key.** Spelling, grammar and
+  semantic checking use bundled models/data from `resources/models/language/`
+  and `resources/dictionaries/`. Optional tuning:
+  - `LEXI_LANGUAGE_MODEL_DIR` — override the language model folder.
+  - `LEXI_GRAMMAR_MODEL=auto` — `auto` uses the rule engine plus the local T5
+    grammar model; `off` uses deterministic rules only.
+  - `LEXI_WORDLIST` / `LEXI_DICTIONARY` — override dictionary file paths.
+  - `LEXI_ORT_THREADS=4` — CPU threads for the language ONNX models.
+
+## Local handwriting OCR pipeline
+No external API calls or runtime downloads. Models are loaded lazily from disk:
+
+1. **Preprocess** — EXIF orientation, projection-profile deskew, CLAHE contrast,
+   resize (max side 1600 px).
+2. **Detect** — `hw-det.onnx` (PP-OCRv4 DBNet) → boxes are merged into full
+   text-line rows (cursive handwriting often produces several word fragments
+   per baseline), tiny speckle boxes are dropped, and each line is cropped in
+   reading order.
+3. **Fast recognise** — `hw-rec-fast.onnx` (PP-OCRv4 rec, CTC) batched over all
+   lines in one inference call; very neat/print-like pages take ≈ 0.15–0.3 s on
+   CPU. Measurements on 30 real IAM handwriting lines show why this is only a
+   fast path: it scores ≈ 41% CER (printed-text model), confidence 0.53–0.86.
+4. **Fallback (used for real handwriting)** — lines below
+   `HW_FAST_CONFIDENCE` (or with non-English script leaks/punctuation junk) go
+   to `hw-rec-trocr-encoder/decoder.onnx`: `microsoft/trocr-base-handwritten`
+   with an **fp32 encoder** + merged quantized decoder. Measured on 30 IAM
+   validation lines: **≈ 3.3% CER, 18/30 exact, ≈ 0.36 s/line** on CPU;
+   a full 10-line handwritten page runs in ≈ 4.4 s. (The quantized encoder
+   was tested and rejected — it gave 35–100% CER hallucinations.)
+5. **Post-process** — fast-engine lines get OCR-glued spaces restored
+   (`overthe` → `over the`); then the local language pipeline checks spelling,
+   grammar and meaning (see below) using the ~47k frequency lexicon and the
+   ~360k-word guard dictionary.
+6. **Cache** — results are stored by image SHA-256 in SQLite; repeat uploads
+   return in a few milliseconds.
+
+Bundled model files: `hw-det.onnx` (~4.5 MB), `hw-rec-fast.onnx` (~11 MB),
+`hw-rec-trocr-encoder.onnx` (~329 MB fp32), `hw-rec-trocr-decoder.onnx`
+(~238 MB quantized), `tokenizer.json`, `dictionary.txt`. Fetch/re-fetch with
+`python scripts/download_models.py` (or `--force`). Use `HW_FALLBACK_MODE=always`
+if you want TrOCR to read every line regardless of the fast-path score.
+
+## Local spelling, grammar & semantic correction
+No external API calls or runtime downloads; all stages run offline in
+`Backend/language_checker.py`:
+
+1. **Spelling** (`correction_model.py`) — curated common misspellings and
+   missing-apostrophe contractions first, then the trained confusion/edit
+   model (letter reversal, missing/extra letter, adjacent swap, edit distance 2
+   fallback). Valid words are protected by `english_words.txt` (top ~13.6k
+   frequency rank + inflection guard) and `english_dictionary.txt` (all words
+   length ≥ 5), so names/technical terms/long words are left untouched while
+   learner errors like `lik`→`like`, `rad`→`read`, `hols`→`holds` are fixed.
+2. **Grammar & syntax** (`grammar_model.py`) — deterministic rules for
+   subject–verb agreement (`He go`→`He goes`), do-support and modals
+   (`didn't went`→`didn't go`, `can goes`→`can go`), `have` + past participle,
+   missing `be` (`He playing`→`He is playing`), `a/an`, confusables
+   (`their/there/they're`, `your/you're`, `its/it's`, `to/too`, `then/than`,
+   `could of`, …), plural/number agreement, double comparatives, repeated
+   words, capitalisation and punctuation spacing.
+3. **Neural grammar model** (`gec_model.py`) — `visheratin/t5-efficient-mini-grammar-correction`
+   exported to int8 ONNX (encoder ~19 MB, decoder ~34 MB; ~10 ms/sentence on
+   CPU). Its proposals are only accepted through a conservative word-level diff
+   filter: verb-inflection/confusable/article/auxiliary edits are allowed,
+   content-word additions or sentence rewrites are rejected.
+4. **Semantic guard** (`semantic_model.py`) — `Xenova/all-MiniLM-L6-v2` int8
+   ONNX (~22 MB) computes 384-d sentence embeddings (mean-pooled, L2-normalised).
+   Model rewrites must keep cosine similarity ≥ 0.62 to the original, and the
+   response reports a meaning-preservation score and page coherence.
+
+Both `/reversals/detect-errors` and `/notes/trocr` run this pipeline while
+keeping their existing response fields (they also add `language_meta` with
+spelling/grammar counts, model timing and semantic scores; each mistake keeps
+`found`/`corrected`/`explanation` and may include `type`/`category`).
 
 ## Deploying on Render
 
@@ -160,7 +274,7 @@ secrets at import time). Real environment variables still take precedence.
 
 | Setting | Value |
 |---|---|
-| Build Command | `pip install -r requirements.txt` |
+| Build Command | `pip install -r requirements.txt && python scripts/download_models.py` |
 | Start Command | `uvicorn main:app --app-dir Backend --host 0.0.0.0 --port $PORT` |
 | Health Check Path | `/api/health` |
 
@@ -168,12 +282,12 @@ Add these environment variables (exact names, case-sensitive):
 
 - `SECRET_KEY` — a long random value, kept stable across deploys so sessions
   and password-reuse fingerprints stay valid.
-- `GEMINI_API_KEY` — paste the key value from your local `.env` (or a Google AI
-  Studio key). This enables photo uploads on **Identify & Correct Errors** and
-  **Notes Converter → Scan Handwriting (Photo)**. Without it the pages still
-  load and every other feature works, but uploading a handwritten photo shows
-  "Handwriting checking is unavailable right now. Please try again later, or
-  type your text in the Notes Converter."
+- No handwriting API key is needed. The build command above fetches the
+  bundled ONNX models into `resources/models/handwriting/` and
+  `resources/models/language/` (plus both dictionary files) so photo uploads
+  on **Identify & Correct Errors** and **Notes Converter → Handwritten Photo**
+  work entirely on the server with no outbound calls at runtime. (Only set
+  `HW_PROVIDERS` if you deliberately want a different execution provider.)
 
 After saving the environment variables, Render redeploys automatically; wait
 until the deploy is **Live**, then hard-refresh the page and upload a photo
@@ -193,9 +307,14 @@ Notes for the free tier:
 Backend/
   main.py              # app entrypoint: mounts API routers + serves Frontend/
   auth_backend.py      # /api/auth/* signup, login, logout, me, forgot-password, SQLite users table
-  notes_backend.py     # /notes/*  syllabify, extract PDF/DOCX/TXT, OCR, save/list PDFs, history
-  reversals_backend.py # /reversals/* handwriting error detection + corrections
-  correction_model.py  # dataset-trained spelling/reversal correction model
+  notes_backend.py     # /notes/*  syllabify, extract PDF/DOCX/TXT, local OCR, save/list PDFs, history
+  reversals_backend.py # /reversals/* handwriting error detection + corrections (local OCR)
+  handwriting_local.py # local ONNX OCR: preprocess, DBNet, fast CTC, TrOCR fallback, SQLite cache
+  correction_model.py  # dataset-trained spelling/reversal correction model + space restoration
+  grammar_model.py     # rule-based syntax/grammar engine + conservative neural-edit filter
+  gec_model.py         # local T5-efficient-mini ONNX grammar-correction model
+  semantic_model.py    # local MiniLM ONNX sentence embeddings, similarity guard, coherence
+  language_checker.py  # end-to-end spelling -> grammar -> semantic orchestration
   writing_backend.py   # /writing/* stroke save/analyze/analytics (SQLite)
   lexassist.db         # SQLite database (auto-created, git-ignored)
   data/
@@ -223,7 +342,7 @@ Frontend/
 | GET | `/api/health` | Health check |
 | POST | `/notes/syllabify` | `{text}` → words + syllables |
 | POST | `/notes/extract-document` | Upload `.pdf`/`.docx`/`.txt` → extracted text + syllables |
-| POST | `/notes/trocr` | Upload handwriting photo → text (needs Gemini key) |
+| POST | `/notes/trocr` | Upload handwriting photo → text (local ONNX OCR + language correction) |
 | POST | `/notes/save-pdf` | Save exported reading-view PDF |
 | POST | `/notes/record-conversion` · `/notes/history/attach-pdf` | Add output to Conversion History (max 5 per user) |
 | GET | `/notes/history` | Latest 5 conversion outputs for the logged-in user |
@@ -233,7 +352,7 @@ Frontend/
 | POST | `/api/auth/logout` | Logout (clears session cookie) |
 | GET | `/api/auth/me` | Current logged-in user (401 for guests) |
 | POST | `/api/auth/forgot-password` | Reset password after verifying date of birth |
-| POST | `/reversals/detect-errors` | Upload handwriting photo → original + corrected text + mistakes |
+| POST | `/reversals/detect-errors` | Upload handwriting photo → original + corrected text + mistakes (spelling + grammar) |
 | POST | `/writing/save-writing` | Save raw stroke points |
 | POST | `/writing/analyze` | Stroke points → smoothness/hesitation/speed feedback |
 | GET | `/writing/analytics` | Past analysis results |
